@@ -200,8 +200,23 @@ MTLClearColor ClearColor(u32 info, u32 w0, u32 w1) {
     for (u32 k = 0; k < 4; ++k) {
       c[k] = n8(w0 >> (8 * k));
     }
-    if (ColorInfo::CompSwap(info) == 1) { // BGRA in memory
+    // The clear word is in memory order; host targets hold export order.
+    switch (ColorInfo::CompSwap(info)) {
+    case 1: // BGRA in memory
       std::swap(c[0], c[2]);
+      break;
+    case 2: // ABGR (GT7 race minimap: transparent clear came out opaque red)
+      std::swap(c[0], c[3]);
+      std::swap(c[1], c[2]);
+      break;
+    case 3: { // ARGB
+      const double a = c[0];
+      c[0] = c[1];
+      c[1] = c[2];
+      c[2] = c[3];
+      c[3] = a;
+      break;
+    }
     }
     break;
   case ColorFormat::C16:
@@ -6767,6 +6782,18 @@ struct MetalRenderer::Impl {
     dst.initialized = true;
     dst.clear_pending = false;
     dst.written = ++write_seq;
+    // The copy keeps the host texel order, so the copy's memory layout is
+    // the source's: a COMP_SWAP 2 source must be read back through the same
+    // selector undo (GT7's race minimap: MSAA ABGR target resolved, then
+    // sampled with swizzle 0x977; without this alpha and color traded places
+    // and the white track line vanished). DC_NO_RESOLVE_SWAP=1: old.
+    static const bool keep_swap = !std::getenv("DC_NO_RESOLVE_SWAP");
+    if (keep_swap && (dst.comp_swap != src.comp_swap ||
+                      dst.three_channels != src.three_channels)) {
+      dst.comp_swap = src.comp_swap;
+      dst.three_channels = src.three_channels;
+      BumpEpoch(__LINE__); // T# selectors over it change meaning
+    }
     NoteTargetWritten(dst);
     if (trace) {
       DC_INFO("gpu:   resolved %#llx into %#llx", (unsigned long long)src.addr,
@@ -10127,6 +10154,19 @@ void MetalRenderer::Impl::Flip(const FlipInfo &f) {
   }
   if (g_capture_request.exchange(false) && !capture_end) {
     StartCapture();
+  }
+  // DC_TRACE_SEC=<s>: F12 once, <s> seconds after the first flip (flip
+  // numbers drift between runs, wall time into a key replay does not).
+  static const double trace_sec =
+      std::getenv("DC_TRACE_SEC") ? std::strtod(std::getenv("DC_TRACE_SEC"), nullptr) : 0;
+  if (trace_sec > 0) {
+    static const auto t0 = std::chrono::steady_clock::now();
+    static bool fired = false;
+    if (!fired && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() >=
+                      trace_sec) {
+      fired = true;
+      g_trace_request.store(true);
+    }
   }
   if (g_trace_request.exchange(false)) {
     trace_frame = frame_count + 1;
