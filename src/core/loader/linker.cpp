@@ -238,8 +238,12 @@ bool Linker::LoadGame(const std::filesystem::path& game_dir) {
 
     VAddr next = kGameModuleBase;
     for (const auto& prx : ListPrx(game_dir)) {
+        // Some dumps carry still-encrypted peripheral modules next to the
+        // eboot (pdiWheel.prx, logiWheel.prx...). The game loads those itself
+        // and copes when they are missing, so skip them instead of failing.
         if (!LoadModule(prx, next)) {
-            return false;
+            DC_WARN("skipping %s (the game runs without it)", prx.filename().c_str());
+            continue;
         }
         next = AlignUp(modules.back()->Base() + modules.back()->Size() + kModuleGap, 1 << 20);
     }
