@@ -47,9 +47,10 @@ u64 GpuClock() {
 // True if [addr, addr + size) is guest memory (one mapping).
 bool Mapped(const void* p, u64 size) {
     const u64 addr = reinterpret_cast<u64>(p);
-    Core::Memory::Vma vma;
-    return addr && Core::Memory::Query(addr, false, &vma) && vma.type != Core::Memory::VmaType::Free &&
-           addr + size <= vma.start + vma.size;
+    u64 start = 0, bytes = 0;
+    Core::Memory::VmaType type{};
+    return addr && Core::Memory::QueryRange(addr, &start, &bytes, &type) &&
+           type != Core::Memory::VmaType::Free && addr + size <= start + bytes;
 }
 
 template <typename T>

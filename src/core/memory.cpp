@@ -344,6 +344,22 @@ bool Query(VAddr addr, bool find_next, Vma* out) {
     return false;
 }
 
+bool QueryRange(VAddr addr, VAddr* start, u64* size, VmaType* type) {
+    std::scoped_lock lk(g_lock);
+    auto it = g_vmas.upper_bound(addr);
+    if (it == g_vmas.begin()) {
+        return false;
+    }
+    const Vma& v = std::prev(it)->second;
+    if (v.start + v.size <= addr) {
+        return false;
+    }
+    *start = v.start;
+    *size = v.size;
+    *type = v.type;
+    return true;
+}
+
 void* DirectHostView() {
     static void* view = [] {
         void* p = mmap(nullptr, kDirectSize, PROT_READ | PROT_WRITE, MAP_SHARED, g_direct_fd, 0);

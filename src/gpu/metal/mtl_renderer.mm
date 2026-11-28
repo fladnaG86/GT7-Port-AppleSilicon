@@ -117,15 +117,16 @@ bool Readable(u64 addr, u64 size) {
     return false;
   }
   for (u64 at = addr, end = addr + size; at < end;) {
-    Core::Memory::Vma vma;
-    if (!Core::Memory::Query(at, false, &vma)) {
+    u64 start = 0, bytes = 0;
+    Core::Memory::VmaType type{};
+    if (!Core::Memory::QueryRange(at, &start, &bytes, &type)) {
       return false;
     }
-    if (at != addr && vma.type != Core::Memory::VmaType::Direct &&
-        vma.type != Core::Memory::VmaType::Flexible) {
+    if (at != addr && type != Core::Memory::VmaType::Direct &&
+        type != Core::Memory::VmaType::Flexible) {
       return false;
     }
-    at = vma.start + vma.size;
+    at = start + bytes;
   }
   return true;
 }
@@ -814,14 +815,47 @@ struct MetalRenderer::Impl {
   // Plain static, not thread_local (TLV crashes in this -no_pie binary): the
   // renderer runs under impl->lock.
   static inline std::vector<u64> *latest_deps = nullptr;
-  AddrDeps SnapDeps(std::vector<u64> &addrs) const {
+  // Scratch lists for latest_deps, one per nesting level (Resolve -> GetTexture),
+  // kept so a cache fill does not allocate. A deque: growing it keeps the
+  // outer levels' references valid.
+  std::deque<std::vector<u64>> looked_pool;
+  u32 looked_depth = 0;
+  struct LookedScope {
+    Impl &im;
+    std::vector<u64> &v;
+    std::vector<u64> *outer;
+    bool open = true;
+    explicit LookedScope(Impl &i)
+        : im(i), v(i.looked_depth < i.looked_pool.size() ? i.looked_pool[i.looked_depth]
+                                                         : i.looked_pool.emplace_back()),
+          outer(latest_deps) {
+      ++im.looked_depth;
+      v.clear();
+      latest_deps = &v;
+    }
+    void End() {
+      if (open) {
+        open = false;
+        latest_deps = outer;
+        --im.looked_depth;
+      }
+    }
+    ~LookedScope() { End(); }
+    LookedScope(const LookedScope &) = delete;
+    LookedScope &operator=(const LookedScope &) = delete;
+  };
+  void SnapDepsInto(std::vector<u64> &addrs, AddrDeps &d) const {
     std::sort(addrs.begin(), addrs.end());
     addrs.erase(std::unique(addrs.begin(), addrs.end()), addrs.end());
-    AddrDeps d;
+    d.clear();
     d.reserve(addrs.size());
     for (u64 a : addrs) {
       d.emplace_back(a, AddrGen(a));
     }
+  }
+  AddrDeps SnapDeps(std::vector<u64> &addrs) const {
+    AddrDeps d;
+    SnapDepsInto(addrs, d);
     return d;
   }
   bool DepsValid(const AddrDeps &d) const {
@@ -1299,7 +1333,9 @@ struct MetalRenderer::Impl {
   u64 draw_count = 0;
   std::set<std::string> reported;
 
+  std::mutex reported_lock; // MslSource also runs on compile workers
   void ReportOnce(const std::string &what) {
+    std::scoped_lock lk(reported_lock);
     if (reported.insert(what).second) {
       DC_WARN("gpu: %s", what.c_str());
     }
@@ -3307,7 +3343,24 @@ struct MetalRenderer::Impl {
     ++compiler->stats.msl_n;
     return src;
   }
-  // MSL for `p`; GPU thread only (reports and dumps).
+  // MslOptions with its own copies of the borrowed spans, for a compile job
+  // that generates the MSL later on a worker. View() rebinds the spans to
+  // this object's storage (call it on the copy the job runs with). The
+  // fused ring sources stay borrowed: their cache never drops entries.
+  struct OwnedMslOptions {
+    Shader::MslOptions o;
+    std::vector<Shader::MslOptions::VertexAttr> attrs;
+    std::vector<TextureType> textures;
+    explicit OwnedMslOptions(const Shader::MslOptions &src)
+        : o(src), attrs(src.vertex_attrs.begin(), src.vertex_attrs.end()),
+          textures(src.textures.begin(), src.textures.end()) {}
+    const Shader::MslOptions &View() {
+      o.vertex_attrs = attrs;
+      o.textures = textures;
+      return o;
+    }
+  };
+  // MSL for `p`, with reports and dumps; any thread.
   std::string MslSource(const Program &p, const Shader::MslOptions &o,
                         u64 key) {
     std::vector<std::string> unsupported;
@@ -4297,13 +4350,11 @@ struct MetalRenderer::Impl {
     }
     CpuTimer t_(cpu_profile ? &cpu_gettex_s : nullptr);
     TextureType tt;
-    std::vector<u64> looked;
-    std::vector<u64> *outer = latest_deps;
-    latest_deps = &looked;
+    LookedScope looked(*this);
     gt_entry = nullptr;
     id<MTLTexture> tex = GetTextureUncached(t, &tt, false);
-    latest_deps = outer;
-    AddrDeps deps = SnapDeps(looked);
+    looked.End();
+    AddrDeps deps = SnapDeps(looked.v);
     ForwardDeps(deps);
     TextureEntry *const persist = tex_persist && deps.empty() ? gt_entry : nullptr;
     texture_cache[key] = TextureCacheEntry{tex, tt, texture_epoch, std::move(deps), frame_count,
@@ -6225,12 +6276,16 @@ struct MetalRenderer::Impl {
   // Draw-time scratch, kept across draws so a draw does not allocate.
   std::vector<TextureType> draw_vs_types, draw_ps_types;
   Resources draw_vs_res, draw_ps_res;
+  std::vector<TextureType> disp_types; // Dispatch scratch
+  Resources disp_res;
+  bool disp_scratch_busy = false;
   // Evaluates each image instruction's descriptors against the user data.
   // `ssharps_`/`tsharps_` are members so a draw does not allocate them again.
   std::vector<std::array<u32, 4>> ssharps_;
   std::vector<std::array<u32, 8>> tsharps_;
   struct ResolveEntry {
-    u64 epoch;
+    u64 epoch = 0;
+    u64 frame = ~0ull; // frame_count it was filled in; ~0: empty
     std::vector<TextureType> types;
     Resources res;
     AddrDeps deps;
@@ -6266,7 +6321,18 @@ struct MetalRenderer::Impl {
     u64 key = 0;
     if (cacheable) {
       if (resolve_cache_frame != frame_count) {
-        resolve_cache.clear();
+        // Results hold for one frame. The entries stay, emptied, so the next
+        // frame's draws refill them without allocating; their textures are
+        // released here as before. Grown past any frame's working set: freed.
+        if (resolve_cache.size() > 8192) {
+          resolve_cache.clear();
+        } else {
+          for (auto &[k, e] : resolve_cache) {
+            e.frame = ~0ull;
+            e.res.tex.clear();
+            e.res.smp.clear();
+          }
+        }
         resolve_cache_frame = frame_count;
       }
       key = Hash(&p);
@@ -6276,7 +6342,8 @@ struct MetalRenderer::Impl {
         ++cpu_resolve_calls;
       }
       if (auto it = resolve_cache.find(key);
-          it != resolve_cache.end() && it->second.epoch == texture_epoch &&
+          it != resolve_cache.end() && it->second.frame == frame_count &&
+          it->second.epoch == texture_epoch &&
           DepsValid(it->second.deps)) {
         if (cpu_profile) {
           ++cpu_resolve_hits;
@@ -6288,9 +6355,7 @@ struct MetalRenderer::Impl {
         return;
       }
     }
-    std::vector<u64> looked;
-    std::vector<u64> *outer = latest_deps;
-    latest_deps = &looked;
+    LookedScope looked(*this);
     for (size_t i = 0; i < p.images.size(); ++i) {
       const auto &img = p.images[i];
       const u32 *t = tsharps_[i].data();
@@ -6371,12 +6436,20 @@ struct MetalRenderer::Impl {
       CpuTimer t(cpu_profile ? &cpu_sampler_s : nullptr);
       out.smp.push_back(GetSampler(s.data()));
     }
-    latest_deps = outer;
-    AddrDeps deps = SnapDeps(looked);
-    ForwardDeps(deps);
-    if (cacheable) {
-      resolve_cache[key] = ResolveEntry{texture_epoch, types, out, std::move(deps)};
+    looked.End();
+    if (!cacheable) {
+      ForwardDeps(SnapDeps(looked.v));
+      return;
     }
+    // Filled in place: an entry from an earlier frame keeps its storage.
+    ResolveEntry &e = resolve_cache[key];
+    SnapDepsInto(looked.v, e.deps);
+    ForwardDeps(e.deps);
+    e.epoch = texture_epoch;
+    e.frame = frame_count;
+    e.types = types;
+    e.res.tex = out.tex;
+    e.res.smp = out.smp;
   }
 
   // The target whose mip level lives at `addr` with this size and format.
@@ -8755,13 +8828,30 @@ void MetalRenderer::Impl::Draw(const RegFile &r, const DrawCall &dc) {
       // blend/format/vertex layout): generating their MSL again was most of
       // the GPU thread's time in a race. DC_ALWAYS_MSL=1 restores it (A/B).
       static const bool always_msl = std::getenv("DC_ALWAYS_MSL") != nullptr;
+      // The MSL itself is generated by the compile job, off this thread
+      // (~6% of it in a race without prewarm): programs are immutable and
+      // never freed, the options are copied. DC_MSL_ON_GPU_THREAD=1: here, as
+      // before.
+      static const bool msl_here = std::getenv("DC_MSL_ON_GPU_THREAD") != nullptr;
       std::string vsrc, fsrc;
+      const Program *vs_gen = nullptr, *ps_gen = nullptr;
+      std::optional<OwnedMslOptions> vo_gen, fo_gen;
       if (always_msl || !compiler->Has(vs_key)) {
-        vsrc = MslSource(*vs, vo, vs_key);
+        if (msl_here || always_msl) {
+          vsrc = MslSource(*vs, vo, vs_key);
+        } else {
+          vs_gen = vs;
+          vo_gen.emplace(vo);
+        }
         ++stat_msl_gen;
       }
       if (ps && (always_msl || !compiler->Has(ps_key))) {
-        fsrc = MslSource(*ps, fo, ps_key);
+        if (msl_here || always_msl) {
+          fsrc = MslSource(*ps, fo, ps_key);
+        } else {
+          ps_gen = ps;
+          fo_gen.emplace(fo);
+        }
         ++stat_msl_gen;
       }
       const bool has_ps = ps != nullptr;
@@ -8818,7 +8908,14 @@ void MetalRenderer::Impl::Draw(const RegFile &r, const DrawCall &dc) {
         rec.state = pstate;
       }
       compiler->Submit([this, d, vsrc = std::move(vsrc), fsrc = std::move(fsrc),
-                        vs_key, ps_key, pkey, flat, vs_addr, ps_addr, has_ps, rec = std::move(rec)] {
+                        vs_gen, ps_gen, vo_gen = std::move(vo_gen), fo_gen = std::move(fo_gen),
+                        vs_key, ps_key, pkey, flat, vs_addr, ps_addr, has_ps, rec = std::move(rec)]() mutable {
+        if (vs_gen && !compiler->Has(vs_key)) {
+          vsrc = MslSource(*vs_gen, vo_gen->View(), vs_key);
+        }
+        if (ps_gen && !compiler->Has(ps_key)) {
+          fsrc = MslSource(*ps_gen, fo_gen->View(), ps_key);
+        }
         id<MTLRenderPipelineState> pso = nil;
         id<MTLFunction> vfn = compiler->Function(vs_key, vsrc, vs_addr);
         id<MTLFunction> ffn =
@@ -9735,8 +9832,24 @@ void MetalRenderer::Impl::Dispatch(const RegFile &r, u32 gx, u32 gy, u32 gz) {
     }
     k += 3;
   }
-  std::vector<TextureType> types;
-  Resources res;
+  // Kept across dispatches so one does not allocate (the compute rings run
+  // this under the renderer lock the graphics ring waits for); locals if a
+  // dispatch ever nests.
+  std::vector<TextureType> nested_types;
+  Resources nested_res;
+  const bool reuse = !disp_scratch_busy;
+  disp_scratch_busy = true;
+  struct BusyReset {
+    bool &b;
+    bool on;
+    ~BusyReset() {
+      if (on) {
+        b = false;
+      }
+    }
+  } busy_reset{disp_scratch_busy, reuse};
+  std::vector<TextureType> &types = reuse ? disp_types : nested_types;
+  Resources &res = reuse ? disp_res : nested_res;
   resolving_shader = addr;
   Resolve(*cs, ud, types, res);
 

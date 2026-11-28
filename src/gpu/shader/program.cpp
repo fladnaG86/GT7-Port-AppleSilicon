@@ -16,8 +16,9 @@ using namespace Gcn;
 namespace {
 
 bool Readable(u64 addr, u64 size) {
-    Core::Memory::Vma vma;
-    return addr && Core::Memory::Query(addr, false, &vma) && addr + size <= vma.start + vma.size;
+    u64 start = 0, bytes = 0;
+    Core::Memory::VmaType type{};
+    return addr && Core::Memory::QueryRange(addr, &start, &bytes, &type) && addr + size <= start + bytes;
 }
 
 u64 HashCode(const std::vector<Inst>& insts, const u32* base, u64 seed) {
@@ -1192,12 +1193,13 @@ bool ReadableCached(u64 addr, u64 size, SgprReadCache* cache) {
     if (addr >= cache->start && addr + size <= cache->end) {
         return true;
     }
-    Core::Memory::Vma vma;
-    if (!addr || !Core::Memory::Query(addr, false, &vma) || addr + size > vma.start + vma.size) {
+    u64 start = 0, bytes = 0;
+    Core::Memory::VmaType type{};
+    if (!addr || !Core::Memory::QueryRange(addr, &start, &bytes, &type) || addr + size > start + bytes) {
         return false;
     }
-    cache->start = vma.start;
-    cache->end = vma.start + vma.size;
+    cache->start = start;
+    cache->end = start + bytes;
     return true;
 }
 
