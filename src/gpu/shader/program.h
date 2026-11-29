@@ -177,13 +177,27 @@ std::unique_ptr<Program> BuildProgram(const BuildInput& in);
 
 // The last guest mapping a descriptor read went through: descriptor words
 // sit next to each other, so one lookup serves a whole draw's worth.
+// Guest mappings recently found readable. Valid while Core::Memory::VmaSeq()
+// is unchanged, so one may be kept across draws (by one thread at a time).
 struct SgprReadCache {
-    u64 start = 0, end = 0;
+    struct Range {
+        u64 start = 0, end = 0;
+    };
+    Range ranges[4];
+    u32 next = 0;
+    u64 seq = ~0ull;
 };
 
-// Evaluates a descriptor dword at draw time. `cache` (optional) must not
-// outlive the draw: a mapping may go away between draws.
+// Whether [addr, addr + size) lies in one guest mapping; `cache` (optional)
+// remembers the mappings found.
+bool ReadableCached(u64 addr, u64 size, SgprReadCache* cache);
+
+// Evaluates a descriptor dword at draw time. `cache`: optional.
 u32 ResolveSgpr(const SgprSource& src, const u32* user_data, SgprReadCache* cache = nullptr);
+
+// ResolveSgpr of `n` sources into out[0..n). Loads of consecutive dwords
+// through one pointer (a whole T# or S#, the usual case) are read at once.
+void ResolveSgprRun(const SgprSource* src, u32 n, const u32* user_data, SgprReadCache* cache, u32* out);
 
 // Guest range [va, va + bytes) a linear base covers at draw time, or false
 // when its access is not bounded with these descriptor values. `stride4`

@@ -147,7 +147,80 @@ int posix_pthread_mutex_destroy(Mutex** mutex) {
     return 0;
 }
 
+// DC_MUTEX_STATS=1: every 5 s, contended locks and timed-lock polling.
+struct MutexStats {
+    std::atomic<u64> locks{0}, contended{0}, timed{0}, timed_sleeps{0}, timed_sleep_ns{0};
+    std::atomic<u64> last_ns{0};
+};
+MutexStats g_mstats;
+bool MutexStatsOn() {
+    static const bool on = std::getenv("DC_MUTEX_STATS") != nullptr;
+    return on;
+}
+void MutexStatsTick() {
+    const u64 now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    u64 last = g_mstats.last_ns.load(std::memory_order_relaxed);
+    if (!last) {
+        g_mstats.last_ns.compare_exchange_strong(last, now);
+        return;
+    }
+    if (now - last < 5'000'000'000ull || !g_mstats.last_ns.compare_exchange_strong(last, now)) {
+        return;
+    }
+    const double s = (now - last) / 1e9;
+    DC_INFO("mutex stats: %.0f locks/s (%.0f contended/s), %.0f timedlocks/s, %.0f sleeps/s, "
+            "%.1f ms slept/s",
+            g_mstats.locks.exchange(0) / s, g_mstats.contended.exchange(0) / s,
+            g_mstats.timed.exchange(0) / s, g_mstats.timed_sleeps.exchange(0) / s,
+            g_mstats.timed_sleep_ns.exchange(0) / 1e6 / s);
+}
+
+// DC_GMUTEX_SPIN_US=<n>: a contended guest lock polls trylock this long
+// before sleeping (the PS4 kernel's adaptive mutexes spin too). A sleeping
+// waiter costs a kernel handoff, slow under Rosetta; GT7 contends ~240
+// locks a frame in a race. 0: sleep at once.
+u64 GuestSpinNs() {
+    static const u64 ns = [] {
+        const char* e = std::getenv("DC_GMUTEX_SPIN_US");
+        return (e ? std::strtoull(e, nullptr, 0) : 0ull) * 1000;
+    }();
+    return ns;
+}
+
+int SpinThenLock(Mutex* m) {
+    const u64 spin = GuestSpinNs();
+    if (spin) {
+        const u64 t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        do {
+            for (int k = 0; k < 16; ++k) {
+                __builtin_ia32_pause();
+            }
+            const int r = pthread_mutex_trylock(&m->m);
+            if (r != EBUSY) {
+                return r;
+            }
+        } while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 < spin);
+    }
+    return pthread_mutex_lock(&m->m);
+}
+
 int posix_pthread_mutex_lock(Mutex** mutex) {
+    if (GuestSpinNs() && !MutexStatsOn()) {
+        Mutex* m = GetMutex(mutex);
+        const int r = pthread_mutex_trylock(&m->m);
+        return r != EBUSY ? r : SpinThenLock(m);
+    }
+    if (MutexStatsOn()) {
+        Mutex* m = GetMutex(mutex);
+        g_mstats.locks.fetch_add(1, std::memory_order_relaxed);
+        MutexStatsTick();
+        const int r = pthread_mutex_trylock(&m->m);
+        if (r != EBUSY) {
+            return r;
+        }
+        g_mstats.contended.fetch_add(1, std::memory_order_relaxed);
+        return SpinThenLock(m);
+    }
     return pthread_mutex_lock(&GetMutex(mutex)->m);
 }
 
@@ -162,15 +235,26 @@ int posix_pthread_mutex_unlock(Mutex** mutex) {
 // macOS has no pthread_mutex_timedlock: poll with short sleeps.
 int TimedLock(Mutex* m, u64 timeout_us) {
     const u64 deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + timeout_us * 1000;
+    const bool stats = MutexStatsOn();
+    if (stats) {
+        g_mstats.timed.fetch_add(1, std::memory_order_relaxed);
+        MutexStatsTick();
+    }
     for (;;) {
         const int r = pthread_mutex_trylock(&m->m);
         if (r != EBUSY) {
             return r;
         }
-        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) {
+        const u64 now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now >= deadline) {
             return ETIMEDOUT;
         }
         usleep(50);
+        if (stats) {
+            g_mstats.timed_sleeps.fetch_add(1, std::memory_order_relaxed);
+            g_mstats.timed_sleep_ns.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - now,
+                                              std::memory_order_relaxed);
+        }
     }
 }
 

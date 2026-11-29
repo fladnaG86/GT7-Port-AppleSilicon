@@ -68,6 +68,8 @@ void SetName(VAddr addr, u64 size, const char* name);
 bool Query(VAddr addr, bool find_next, Vma* out);
 // Query without the name (no string copy): the GPU side asks per draw.
 bool QueryRange(VAddr addr, VAddr* start, u64* size, VmaType* type);
+// Changes whenever any mapping is added, removed or split (before the change).
+u64 VmaSeq();
 
 // ---- GPU view ----
 // The whole direct memory object mapped once more at a host address, so that

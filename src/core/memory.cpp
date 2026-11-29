@@ -29,6 +29,8 @@ int g_direct_fd = -1;
 std::map<u64, u64> g_direct_used; // phys start -> size
 std::map<VAddr, Vma> g_vmas;      // start -> mapping (non-overlapping)
 std::atomic<u64> g_generation{0}; // bumped whenever the mapping set changes
+// Bumped on every change of g_vmas, before it: readers caching a range check it.
+std::atomic<u64> g_vma_seq{0};
 // DC_ALL_MAP_BUMPS=1: old behaviour, every unmap/reserve bumps it.
 const bool kAllBumps = std::getenv("DC_ALL_MAP_BUMPS") != nullptr;
 
@@ -97,6 +99,7 @@ VAddr FindFree(VAddr hint, u64 size, u64 align) {
 
 // Removes [start, start+size) from the VMA map, splitting partial overlaps.
 void Carve(VAddr start, u64 size) {
+    g_vma_seq.fetch_add(1, std::memory_order_acq_rel);
     const VAddr end = start + size;
     auto it = g_vmas.upper_bound(start);
     if (it != g_vmas.begin()) {
@@ -167,6 +170,7 @@ void Init() {
 
 void MarkUsed(VAddr start, u64 size, const char* name) {
     std::scoped_lock lk(g_lock);
+    g_vma_seq.fetch_add(1, std::memory_order_acq_rel);
     g_vmas[start] = {start, AlignUp(size, kPage), 0, VmaType::Reserved, 0, name};
 }
 
@@ -256,6 +260,7 @@ int MapDirect(VAddr* addr, u64 size, int prot, int flags, u64 phys, u64 align, c
         DC_ERROR("direct map %#llx+%#llx failed: %d", *addr, size, errno);
         return ENOMEM;
     }
+    g_vma_seq.fetch_add(1, std::memory_order_acq_rel);
     g_vmas[*addr] = {*addr, size, prot, VmaType::Direct, phys, name ? name : ""};
     return 0;
 }
@@ -274,6 +279,7 @@ int MapFlexible(VAddr* addr, u64 size, int prot, int flags, const char* name) {
     if (p == MAP_FAILED) {
         return ENOMEM;
     }
+    g_vma_seq.fetch_add(1, std::memory_order_acq_rel);
     g_vmas[*addr] = {*addr, size, prot, VmaType::Flexible, 0, name ? name : ""};
     return 0;
 }
@@ -289,6 +295,7 @@ int Reserve(VAddr* addr, u64 size, int flags, u64 align) {
         return err;
     }
     AddressSpace::Unmap(*addr, size);
+    g_vma_seq.fetch_add(1, std::memory_order_acq_rel);
     g_vmas[*addr] = {*addr, size, 0, VmaType::Reserved, 0, ""};
     return 0;
 }
@@ -370,6 +377,10 @@ void* DirectHostView() {
         return p;
     }();
     return view;
+}
+
+u64 VmaSeq() {
+    return g_vma_seq.load(std::memory_order_acquire);
 }
 
 u64 DirectMapGeneration() {

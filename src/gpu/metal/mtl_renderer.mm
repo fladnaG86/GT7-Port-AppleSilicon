@@ -3264,7 +3264,7 @@ struct MetalRenderer::Impl {
 
   Program *GetProgram(Stage stage, u64 addr, const u32 *ud, u32 num_user_sgprs,
                       u32 vgpr_comp_cnt, u32 compute_rsrc2 = 0) {
-    if (!Readable(addr, 16)) {
+    if (!Shader::ReadableCached(addr, 16, &sgpr_rc) && !Readable(addr, 16)) {
       return nullptr;
     }
     const u32 *code = reinterpret_cast<const u32 *>(addr);
@@ -3279,7 +3279,8 @@ struct MetalRenderer::Impl {
           return e.prog.get();
         }
       }
-      if (!Readable(addr, e.code.size() * 4) ||
+      if ((!Shader::ReadableCached(addr, e.code.size() * 4, &sgpr_rc) &&
+           !Readable(addr, e.code.size() * 4)) ||
           std::memcmp(e.code.data(), code, e.code.size() * 4) != 0) {
         continue;
       }
@@ -6276,6 +6277,8 @@ struct MetalRenderer::Impl {
   // Draw-time scratch, kept across draws so a draw does not allocate.
   std::vector<TextureType> draw_vs_types, draw_ps_types;
   Resources draw_vs_res, draw_ps_res;
+  // Mappings recently found readable (renderer lock held; checks VmaSeq).
+  Shader::SgprReadCache sgpr_rc;
   std::vector<TextureType> disp_types; // Dispatch scratch
   Resources disp_res;
   bool disp_scratch_busy = false;
@@ -6299,20 +6302,16 @@ struct MetalRenderer::Impl {
     out.smp.clear();
     ssharps_.clear();
     tsharps_.clear();
-    Shader::SgprReadCache rc;
+    Shader::SgprReadCache &rc = sgpr_rc;
     for (const auto &ss : p.samplers) {
       std::array<u32, 4> s{};
-      for (u32 k = 0; k < 4; ++k) {
-        s[k] = Shader::ResolveSgpr(ss[k], ud, &rc);
-      }
+      Shader::ResolveSgprRun(ss.data(), 4, ud, &rc, s.data());
       ssharps_.push_back(s);
     }
     bool cacheable = tex_cache && !tex_cache_check && !dump_texture && !trace;
     for (const auto &img : p.images) {
       std::array<u32, 8> t{};
-      for (u32 k = 0; k < 8; ++k) {
-        t[k] = Shader::ResolveSgpr(img.tsharp[k], ud, &rc);
-      }
+      Shader::ResolveSgprRun(img.tsharp.data(), 8, ud, &rc, t.data());
       tsharps_.push_back(t);
       cacheable &= !img.storage;
     }
@@ -8481,7 +8480,7 @@ void MetalRenderer::Impl::Draw(const RegFile &r, const DrawCall &dc) {
   u64 vlayout = 0;
   if (!sw_fetch && !rect && !tess_draw && !fused_pending.on && !vs->vertex_inputs.empty() &&
       vs->vertex_inputs.size() <= kMaxVertexBuffers) {
-    Shader::SgprReadCache rc;
+    Shader::SgprReadCache &rc = sgpr_rc;
     bool ok = true;
     draw_vattrs.clear();
     for (u32 k = 0; k < vs->vertex_inputs.size(); ++k) {

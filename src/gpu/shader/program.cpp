@@ -1184,26 +1184,50 @@ std::unique_ptr<Program> BuildProgram(const BuildInput& in) {
     return p;
 }
 
-namespace {
-
 bool ReadableCached(u64 addr, u64 size, SgprReadCache* cache) {
     if (!cache) {
         return Readable(addr, size);
     }
-    if (addr >= cache->start && addr + size <= cache->end) {
-        return true;
+    const u64 seq = Core::Memory::VmaSeq();
+    if (cache->seq != seq) {
+        *cache = SgprReadCache{};
+        cache->seq = seq;
+    }
+    for (const auto& r : cache->ranges) {
+        if (addr >= r.start && addr + size <= r.end) {
+            return addr != 0;
+        }
     }
     u64 start = 0, bytes = 0;
     Core::Memory::VmaType type{};
     if (!addr || !Core::Memory::QueryRange(addr, &start, &bytes, &type) || addr + size > start + bytes) {
         return false;
     }
-    cache->start = start;
-    cache->end = start + bytes;
+    cache->ranges[cache->next++ & 3] = {start, start + bytes};
     return true;
 }
 
-} // namespace
+
+void ResolveSgprRun(const SgprSource* src, u32 n, const u32* ud, SgprReadCache* cache, u32* out) {
+    const SgprSource& s0 = src[0];
+    bool run = n > 1 && (s0.kind == SgprSource::PointerLoad || s0.kind == SgprSource::BufferLoad);
+    for (u32 k = 1; run && k < n; ++k) {
+        run = src[k].kind == s0.kind && src[k].ud == s0.ud && src[k].offset == s0.offset + 4 * k;
+    }
+    if (run) {
+        const u64 base = s0.kind == SgprSource::PointerLoad
+                             ? (u64(ud[s0.ud]) | (u64(ud[s0.ud + 1]) << 32)) & 0xFFFFFFFFFFFFull
+                             : u64(ud[s0.ud]) | (u64(ud[s0.ud + 1] & 0xFFF) << 32);
+        const u64 addr = base + s0.offset;
+        if (ReadableCached(addr, 4ull * n, cache)) {
+            std::memcpy(out, reinterpret_cast<const void*>(addr), 4ull * n);
+            return;
+        }
+    }
+    for (u32 k = 0; k < n; ++k) { // dword by dword, each unreadable one 0
+        out[k] = ResolveSgpr(src[k], ud, cache);
+    }
+}
 
 u32 ResolveSgpr(const SgprSource& src, const u32* ud, SgprReadCache* cache) {
     switch (src.kind) {
