@@ -10811,6 +10811,17 @@ MetalRenderer::~MetalRenderer() {
 }
 
 void MetalRenderer::Draw(const RegFile &regs, const DrawCall &draw) {
+  // DC_DRAW_DELAY_NS=<n> (measurement): busy-waits n ns per draw, to see how
+  // much the frame time follows the graphics thread's time.
+  static const u64 delay_ns = [] {
+    const char *e = std::getenv("DC_DRAW_DELAY_NS");
+    return e ? std::strtoull(e, nullptr, 10) : 0ull;
+  }();
+  if (delay_ns) {
+    const u64 t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 < delay_ns) {
+    }
+  }
   RendererLock lk(impl->lock, impl->InBatch());
   if (!impl->draw_thread) {
     impl->draw_thread = pthread_mach_thread_np(pthread_self());
